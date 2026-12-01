@@ -1,0 +1,47 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # Lee la version de Gradle desde gradle/wrapper (si no existe usa 9.1.0)
+      - name: Detectar version de Gradle
+        id: gv
+        run: |
+          VER=$(grep distributionUrl gradle/wrapper/gradle-wrapper.properties 2>/dev/null | sed -E 's/.*gradle-([0-9.]+)-(bin|all).*/\1/' || true)
+          echo "version=${VER:-9.1.0}" >> "$GITHUB_OUTPUT"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.gv.outputs.version }}
+
+      # build.gradle.kts firma el debug con debug.keystore en la raiz
+      - name: Crear debug.keystore
+        run: |
+          keytool -genkeypair -v -keystore debug.keystore \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Preparar .env
+        run: cp .env.example .env
+
+      - name: Compilar APK debug
+        run: gradle assembleDebug --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PulseStep-debug-apk
+          path: app/build/outputs/apk/debug/*.apk

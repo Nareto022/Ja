@@ -204,7 +204,7 @@ object LaneColorPalette {
         // 10K-18K dual-hand symmetrical coloring
         val half = keyCount / 2
         val localIndex = if (lane < half) lane else lane - half
-        return maniaPalette[localIndex % maniPalette.size]
+        return maniaPalette[localIndex % maniaPalette.size]
     }
 
     fun snapColor(division: Int): Color = when (division) {

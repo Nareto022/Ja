@@ -1,0 +1,6 @@
+{
+  "name": "PulseStep",
+  "description": "Juego rítmico móvil StepMania + FNF con soporte 1K–18K, multitouch real de 10+ dedos, motor de audio de baja latencia y calibración táctil.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

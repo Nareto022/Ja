@@ -14,12 +14,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.*
 
-/**
- * Low-latency PCM AudioTrack synthesis engine.
- * Generates beat-locked backing music synchronized to BPM/Stops/TimingEngine,
- * mixes sub-10ms polyphonic hitsounds directly on the audio thread, and provides
- * AudioTimestamp + nanoTime interpolated playback clocks.
- */
 class SynthAudioEngine {
 
     companion object {
@@ -92,7 +86,6 @@ class SynthAudioEngine {
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        // Small low-latency buffer (~11-23ms)
         val bufferBytes = max(minBuf, 1024 * 2)
 
         val builder = AudioTrack.Builder()
@@ -122,64 +115,16 @@ class SynthAudioEngine {
 
         audioThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val chunkSamples = 256 // ~5.8ms per chunk for rapid hitsound mixing
-            val mixBuffer = FloatArray(chunkSamples)
+            val chunkSamples = 256
             val pcmOut = ShortArray(chunkSamples)
             val activeVoices = mutableListOf<ActiveSfxVoice>()
+            val pcm: ShortArray? = chart.audioPath?.let { AudioDecoder.decodeToMono(it, SAMPLE_RATE) }
             var frameCursor = 0L
 
             while (isRunning.get()) {
                 if (isPaused.get()) {
                     Thread.sleep(10)
-                    continue
-                }
-
-                // Drain queued hitsounds
-                while (true) {
-                    val voice = pendingSfxQueue.poll() ?: break
-                    if (activeVoices.size < 16) activeVoices += voice
-                }
-
-                for (i in 0 until chunkSamples) {
-                    val absoluteSample = frameCursor + i
-                    val timeMs = (absoluteSample * 1000.0 / SAMPLE_RATE) - currentLeadInMs
-                    var sample = 0f
-
-                    if (musicVolume > 0.01f && timeMs >= -400.0 && timeMs <= chart.durationMs + 500.0) {
-                        sample += synthesizeChartSample(timeMs, chart.synthStyle, timingEngine) * musicVolume * 0.55f
-                    }
-
-                    // Mix polyphonic hitsounds
-                    var vIdx = activeVoices.size - 1
-                    while (vIdx >= 0) {
-                        val v = activeVoices[vIdx]
-                        sample += synthesizeSfxSample(v) * hitsoundVolume * 0.65f
-                        v.sampleIndex++
-                        if (v.sampleIndex >= v.totalSamples) {
-                            activeVoices.removeAt(vIdx)
-                        }
-                        vIdx--
-                    }
-
-                    // Soft clip
-                    val clipped = tanh(sample.toDouble()).toFloat()
-                    pcmOut[i] = (clipped * 32767f).toInt().coerceIn(-32768, 32767).toShort()
-                }
-
-                val written = track.write(pcmOut, 0, chunkSamples, AudioTrack.WRITE_BLOCKING)
-                if (written > 0) {
-                    frameCursor += written
-                    totalFramesWritten.set(frameCursor)
-                    if (track.getTimestamp(audioTimestamp)) {
-                        lastTimestampFramePos.set(audioTimestamp.framePosition)
-                        lastTimestampNano.set(audioTimestamp.nanoTime)
-                    }
-                }
-            }
-        }, "PulseStepAudioThread").apply { start() }
-    }
-
-    fun startCalibrationMetronome(hitsoundVol: Float = 0.85f) {
+                        fun startCalibrationMetronome(hitsoundVol: Float = 0.85f) {
         stop()
         musicVolume = 0f
         hitsoundVolume = hitsoundVol
@@ -223,7 +168,7 @@ class SynthAudioEngine {
             val chunkSamples = 256
             val pcmOut = ShortArray(chunkSamples)
             var frameCursor = 0L
-            val samplesPerBeat = SAMPLE_RATE / 2 // 120 BPM = 500ms
+            val samplesPerBeat = SAMPLE_RATE / 2
 
             while (isRunning.get()) {
                 for (i in 0 until chunkSamples) {
@@ -269,9 +214,6 @@ class SynthAudioEngine {
         runCatching { audioTrack?.play() }
     }
 
-    /**
-     * Returns hardware-interpolated song playback position in milliseconds.
-     */
     fun getPlaybackTimeMs(): Double {
         val track = audioTrack ?: return -currentLeadInMs
         val tsFrame = lastTimestampFramePos.get()
@@ -300,8 +242,7 @@ class SynthAudioEngine {
         lastTimestampNano.set(0L)
         lastTimestampFramePos.set(0L)
     }
-
-    private fun synthesizeSfxSample(v: ActiveSfxVoice): Float {
+        private fun synthesizeSfxSample(v: ActiveSfxVoice): Float {
         val t = v.sampleIndex.toFloat() / SAMPLE_RATE
         return when (v.type) {
             HitSfxType.TAP -> {
@@ -327,16 +268,12 @@ class SynthAudioEngine {
         }
     }
 
-    /**
-     * Synthesizes beat-locked backing audio synced to TimingEngine BPM and Stops.
-     */
     private fun synthesizeChartSample(
         timeMs: Double,
         style: SynthStyle,
         timingEngine: TimingEngine
     ): Float {
         if (timeMs < 0.0) {
-            // 4-beat countdown tick during lead-in!
             val firstBpm = timingEngine.bpmSegments.first().bpm
             val beatDurMs = 60_000.0 / firstBpm
             val beatPos = timeMs / beatDurMs
@@ -356,12 +293,10 @@ class SynthAudioEngine {
         val beatInt = floor(beat).toInt()
         val secInBeat = (beatFrac * 60.0 / bpm).toFloat()
 
-        // Kick on every beat (0, 1, 2, 3)
         val kickEnv = exp(-secInBeat * 22f)
         val kickFreq = 52f + 115f * exp(-secInBeat * 38f)
         val kick = sin(2f * PI.toFloat() * kickFreq * secInBeat) * kickEnv * 0.65f
 
-        // Snare on beats 1 and 3
         val snare = if (beatInt % 2 == 1) {
             val snEnv = exp(-secInBeat * 28f)
             val tone = sin(2f * PI.toFloat() * 210f * secInBeat)
@@ -370,7 +305,6 @@ class SynthAudioEngine {
             (tone * 0.4f + noise * 0.5f) * snEnv * 0.42f
         } else 0f
 
-        // Hi-hat on 8th notes
         val eighthFrac = (beat * 2.0) - floor(beat * 2.0)
         val secInEighth = (eighthFrac * 30.0 / bpm).toFloat()
         val hatEnv = exp(-secInEighth * 65f)
@@ -378,10 +312,9 @@ class SynthAudioEngine {
         val hatNoise = ((hatHash ushr 16) and 0xFF) / 128f - 1f
         val hat = hatNoise * hatEnv * 0.14f
 
-        // Style-specific bass + synth arp
         val progression = when (style) {
-            SynthStyle.SYNTHWAVE -> floatArrayOf(110f, 87.31f, 98f, 130.81f) // A2, F2, G2, C3
-            SynthStyle.FUNK_GROOVE -> floatArrayOf(146.83f, 130.81f, 116.54f, 130.81f) // D3, C3, Bb2, C3
+            SynthStyle.SYNTHWAVE -> floatArrayOf(110f, 87.31f, 98f, 130.81f)
+            SynthStyle.FUNK_GROOVE -> floatArrayOf(146.83f, 130.81f, 116.54f, 130.81f)
             SynthStyle.HYPER_TRANCE -> floatArrayOf(130.81f, 146.83f, 164.81f, 196f)
             SynthStyle.CYBER_MATRIX -> floatArrayOf(98f, 116.54f, 130.81f, 146.83f)
             SynthStyle.OMEGA_CORE -> floatArrayOf(82.41f, 92.50f, 110f, 123.47f)
@@ -392,7 +325,6 @@ class SynthAudioEngine {
         val bassEnv = (1f - beatFrac.toFloat() * 0.35f)
         val bass = sin(2f * PI.toFloat() * rootFreq * secAbs) * 0.30f * bassEnv
 
-        // 16th-note melodic arp
         val step16 = floor(beat * 4.0).toInt()
         val arpMult = when (step16 % 4) {
             0 -> 2f
@@ -409,4 +341,6 @@ class SynthAudioEngine {
 
         return kick + snare + hat + bass + arp
     }
-}
+                }
+    
+                    
